@@ -42,6 +42,11 @@ jobs:
     env:
       VCPKG_ROOT: /opt/vcpkg
       VCPKG_FORCE_SYSTEM_BINARIES: "1"
+      # Link against Alpine's musl and crt files, the ones DuckDB and
+      # libstdc++.a were built with, not rustup's bundled copies. An explicit
+      # target keeps these flags off build scripts and proc-macros.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      RUSTFLAGS: -C link-self-contained=no
     steps:
       - name: Install tools
         run: |
@@ -107,13 +112,14 @@ jobs:
       - name: Package
         working-directory: bantou
         run: |
-          ./target/release/bantou-duck --version
-          if ldd target/release/bantou-duck 2>/dev/null | grep -q '=>'; then
-            echo "::error::bantou-duck is not static"; ldd target/release/bantou-duck; exit 1
+          bin=target/x86_64-unknown-linux-musl/release
+          "$bin/bantou-duck" --version
+          if ldd "$bin/bantou-duck" 2>/dev/null | grep -q '=>'; then
+            echo "::error::bantou-duck is not static"; ldd "$bin/bantou-duck"; exit 1
           fi
           mkdir -p ../out
-          tar -C target/release -czf ../out/bantou-duck-linux-x86_64.tar.gz bantou-duck
-          ls -l target/release/bantou-duck ../out
+          tar -C "$bin" -czf ../out/bantou-duck-linux-x86_64.tar.gz bantou-duck
+          ls -l "$bin/bantou-duck" ../out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bantou-duck-linux-x86_64

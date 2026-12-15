@@ -42,14 +42,14 @@ jobs:
     env:
       VCPKG_ROOT: /opt/vcpkg
       VCPKG_FORCE_SYSTEM_BINARIES: "1"
-      # Fully static: no glibc or libstdc++ needed on the target machine.
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - name: Install tools
         run: |
           apk add --no-cache bash build-base cmake ninja python3 git curl zip unzip tar \
             pkgconf perl linux-headers ccache rustup
           # Alpine's packaged Rust lags behind what the duckdb crate needs.
+          # rustup's musl toolchain links statically by default (Alpine's does
+          # not), which is what makes the binary run on any Linux.
           rustup-init -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

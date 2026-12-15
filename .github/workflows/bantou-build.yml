@@ -2,6 +2,11 @@
 # runs on. A tag `duck-<duckdb version>-<n>` (e.g. duck-2.0.1-1) publishes the
 # binaries and their sha256 sums as a GitHub release; bantou pins those sums.
 # Free GitHub-hosted runners only; no secrets.
+#
+# The DuckDB build (bantou/dist/, ~30 min) is cached under a key made of the
+# last commit outside bantou/ and .github/ plus the build script's hash, so
+# changes to the helper alone only compile Rust. ccache and vcpkg's binary
+# cache are saved even when a later step fails.
 name: bantou-build
 
 on:
@@ -25,6 +30,8 @@ env:
   VCPKG_COMMIT: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
+  # Release tags name the build; everything else is a dev build.
+  BANTOU_DUCK_VERSION: ${{ startsWith(github.ref, 'refs/tags/duck-') && github.ref_name || format('dev-{0}', github.sha) }}
 
 jobs:
   linux:
@@ -41,36 +48,72 @@ jobs:
       - name: Install tools
         run: |
           apk add --no-cache bash build-base cmake ninja python3 git curl zip unzip tar \
-            pkgconf perl linux-headers ccache rust cargo
+            pkgconf perl linux-headers ccache rustup
+          # Alpine's packaged Rust lags behind what the duckdb crate needs.
+          rustup-init -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # build-duckdb.sh reads the release tag
-      - name: Mark checkout safe
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache key
+        id: key
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          duckdb="$(git log -1 --format=%H -- . ':!bantou' ':!.github')"
+          script="$(sha256sum bantou/scripts/build-duckdb.sh | cut -c1-16)"
+          echo "dist=dist-linux-musl-$duckdb-$script" >> "$GITHUB_OUTPUT"
+      - name: Restore DuckDB build
+        id: dist
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bantou/dist
+          key: ${{ steps.key.outputs.dist }}
+      - name: Restore compiler caches
+        if: steps.dist.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .ccache
-            /root/.cache/vcpkg
+            /github/home/.cache/vcpkg
           key: linux-musl-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
           restore-keys: linux-musl-${{ env.VCPKG_COMMIT }}-
       - name: Install vcpkg
+        if: steps.dist.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
           git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
           "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
       - name: Build DuckDB
+        id: build
+        if: steps.dist.outputs.cache-hit != 'true'
         run: bantou/scripts/build-duckdb.sh
+      - name: Save compiler caches
+        if: always() && steps.dist.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ccache
+            /github/home/.cache/vcpkg
+          key: linux-musl-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
+      - name: Save DuckDB build
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bantou/dist
+          key: ${{ steps.key.outputs.dist }}
       - name: Test
         working-directory: bantou
         run: cargo test --release --locked
       - name: Package
         working-directory: bantou
         run: |
-          file target/release/bantou-duck || true
-          ! ldd target/release/bantou-duck 2>/dev/null | grep -q '=>' # must be static
+          ./target/release/bantou-duck --version
+          if ldd target/release/bantou-duck 2>/dev/null | grep -q '=>'; then
+            echo "::error::bantou-duck is not static"; ldd target/release/bantou-duck; exit 1
+          fi
           mkdir -p ../out
           tar -C target/release -czf ../out/bantou-duck-linux-x86_64.tar.gz bantou-duck
+          ls -l target/release/bantou-duck ../out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bantou-duck-linux-x86_64
@@ -85,11 +128,28 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - name: Install tools
-        run: brew install ninja ccache
+        run: |
+          brew install ninja ccache
+          rustup toolchain install stable --profile minimal
+          rustup default stable
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache key
+        id: key
+        run: |
+          duckdb="$(git log -1 --format=%H -- . ':!bantou' ':!.github')"
+          script="$(shasum -a 256 bantou/scripts/build-duckdb.sh | cut -c1-16)"
+          echo "dist=dist-macos-arm64-$duckdb-$script" >> "$GITHUB_OUTPUT"
+      - name: Restore DuckDB build
+        id: dist
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bantou/dist
+          key: ${{ steps.key.outputs.dist }}
+      - name: Restore compiler caches
+        if: steps.dist.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .ccache
@@ -97,21 +157,40 @@ jobs:
           key: macos-arm64-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
           restore-keys: macos-arm64-${{ env.VCPKG_COMMIT }}-
       - name: Install vcpkg
+        if: steps.dist.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
           git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
           "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
       - name: Build DuckDB
+        id: build
+        if: steps.dist.outputs.cache-hit != 'true'
         run: bantou/scripts/build-duckdb.sh
+      - name: Save compiler caches
+        if: always() && steps.dist.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ccache
+            ~/.cache/vcpkg
+          key: macos-arm64-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
+      - name: Save DuckDB build
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bantou/dist
+          key: ${{ steps.key.outputs.dist }}
       - name: Test
         working-directory: bantou
         run: cargo test --release --locked
       - name: Package
         working-directory: bantou
         run: |
+          ./target/release/bantou-duck --version
           otool -L target/release/bantou-duck
           mkdir -p ../out
           tar -C target/release -czf ../out/bantou-duck-darwin-arm64.tar.gz bantou-duck
+          ls -l target/release/bantou-duck ../out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bantou-duck-darwin-arm64

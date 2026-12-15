@@ -33,7 +33,13 @@ fn main() {
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     match (os.as_str(), target_env.as_str()) {
-        ("macos", _) => println!("cargo:rustc-link-lib=dylib=c++"),
+        ("macos", _) => {
+            println!("cargo:rustc-link-lib=dylib=c++");
+            // curl and httpfs's TLS code ask macOS for proxies and system certificates.
+            for framework in ["Security", "SystemConfiguration", "CoreFoundation"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
+        }
         (_, "musl") => println!("cargo:rustc-link-lib=static=stdc++"),
         _ => println!("cargo:rustc-link-lib=dylib=stdc++"),
     }

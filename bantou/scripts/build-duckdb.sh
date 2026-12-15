@@ -21,7 +21,7 @@ case "$(uname -s)-$(uname -m)" in
     triplet="${VCPKG_TARGET_TRIPLET:-x64-linux}"
     # DuckDB's own musl switch: no jemalloc (it crashes in static musl
     # binaries) and musl-specific code paths.
-    if ldd --version 2>&1 | grep -q musl; then export DUCKDB_PLATFORM=linux_amd64_musl; fi
+    if [[ -e /lib/ld-musl-x86_64.so.1 ]]; then export DUCKDB_PLATFORM=linux_amd64_musl; fi
     ;;
   Darwin-arm64) triplet="${VCPKG_TARGET_TRIPLET:-arm64-osx}" ;;
   *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
@@ -68,5 +68,8 @@ if [[ "$(uname -s)" == Darwin ]]; then
   libtool -static -o "$out" "${archives[@]}"
 else
   { echo "create $out"; for a in "${archives[@]}"; do echo "addlib $a"; done; echo save; echo end; } | ar -M
+fi
+if [[ "${DUCKDB_PLATFORM:-}" == *musl ]] && ar t "$out" | grep -q jemalloc; then
+  echo "jemalloc ended up in a musl build" >&2; exit 1
 fi
 ls -l "$out"

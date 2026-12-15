@@ -50,13 +50,18 @@ fn main() {
                 .output()
                 .expect("run c++ to locate libstdc++.a");
             let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
-            assert!(path.is_absolute(), "c++ does not know libstdc++.a");
-            // The archive itself, as a link arg: it goes after every library,
-            // including libduckdb-sys's archive (a link-lib from this crate
-            // would come before it and leave its C++ symbols unresolved), and
-            // rustc ends the libraries with -Bdynamic, under which -lstdc++
-            // would pick libstdc++.so.
-            println!("cargo:rustc-link-arg={}", path.display());
+            if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+            }
+            // As link args these go after every library, including
+            // libduckdb-sys's archive (a link-lib from this crate would come
+            // before it and leave its C++ symbols unresolved). rustc ends its
+            // libraries with -Bdynamic, under which -lstdc++ picks the .so, so
+            // switch back to static; libc follows because libstdc++ needs it
+            // and the linker does not look back.
+            for arg in ["-Wl,-Bstatic", "-lstdc++", "-lc"] {
+                println!("cargo:rustc-link-arg={arg}");
+            }
             // musl gives new threads the stack size in PT_GNU_STACK, 128 KiB by
             // default; DuckDB's workers need more (its own musl build uses 8 MiB).
             println!("cargo:rustc-link-arg=-Wl,-z,stack-size=8388608");

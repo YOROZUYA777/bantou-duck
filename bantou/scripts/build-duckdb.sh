@@ -17,7 +17,12 @@ root="$(cd "$here/.." && pwd)"
 : "${VCPKG_ROOT:?set VCPKG_ROOT to a vcpkg checkout}"
 
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) triplet="${VCPKG_TARGET_TRIPLET:-x64-linux}" ;;
+  Linux-x86_64)
+    triplet="${VCPKG_TARGET_TRIPLET:-x64-linux}"
+    # DuckDB's own musl switch: no jemalloc (it crashes in static musl
+    # binaries) and musl-specific code paths.
+    if ldd --version 2>&1 | grep -q musl; then export DUCKDB_PLATFORM=linux_amd64_musl; fi
+    ;;
   Darwin-arm64) triplet="${VCPKG_TARGET_TRIPLET:-arm64-osx}" ;;
   *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac

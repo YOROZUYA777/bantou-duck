@@ -58,6 +58,9 @@ fn main() {
             // its C++ symbols unresolved. The target links statically, so this
             // picks libstdc++.a.
             println!("cargo:rustc-link-arg=-lstdc++");
+            // musl gives new threads the stack size in PT_GNU_STACK, 128 KiB by
+            // default; DuckDB's workers need more (its own musl build uses 8 MiB).
+            println!("cargo:rustc-link-arg=-Wl,-z,stack-size=8388608");
         }
         _ => println!("cargo:rustc-link-lib=dylib=stdc++"),
     }

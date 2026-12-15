@@ -1,0 +1,5 @@
+# libduckdb-sys links the static library that scripts/build-duckdb.sh leaves in dist/.
+[env]
+DUCKDB_LIB_DIR = { value = "dist/lib", relative = true }
+DUCKDB_INCLUDE_DIR = { value = "../src/include", relative = true }
+DUCKDB_STATIC = "1"

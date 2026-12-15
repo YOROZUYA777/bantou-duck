@@ -1,0 +1,22 @@
+[package]
+name = "bantou-duck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Resident DuckDB helper for the bantou daemon: an encrypted local IM archive behind a JSON-lines protocol."
+publish = false
+
+[dependencies]
+# Linked against the DuckDB built from this branch (scripts/build-duckdb.sh), never the crate's bundled copy.
+# The version must match the branch's DuckDB release: 1.20001.0 is DuckDB v2.0.1.
+duckdb = { version = "=1.20001.0", default-features = false }
+base64 = "0.22"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+strip = true
+lto = "thin"

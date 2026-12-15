@@ -1,0 +1,141 @@
+# Builds the bantou-duck helper (bantou/) for the platforms the bantou daemon
+# runs on. A tag `duck-<duckdb version>-<n>` (e.g. duck-2.0.1-1) publishes the
+# binaries and their sha256 sums as a GitHub release; bantou pins those sums.
+# Free GitHub-hosted runners only; no secrets.
+name: bantou-build
+
+on:
+  push:
+    branches: [bantou]
+    tags: ["duck-*"]
+    paths-ignore: ["*.md"]
+  pull_request:
+    branches: [bantou]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bantou-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The vcpkg commit DuckDB v2.0.1's own CI uses.
+  VCPKG_COMMIT: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  linux:
+    name: linux-x86_64 (musl, static)
+    runs-on: ubuntu-24.04
+    container: alpine:3.22
+    timeout-minutes: 240
+    env:
+      VCPKG_ROOT: /opt/vcpkg
+      VCPKG_FORCE_SYSTEM_BINARIES: "1"
+      # Fully static: no glibc or libstdc++ needed on the target machine.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Install tools
+        run: |
+          apk add --no-cache bash build-base cmake ninja python3 git curl zip unzip tar \
+            pkgconf perl linux-headers ccache rust cargo
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # build-duckdb.sh reads the release tag
+      - name: Mark checkout safe
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ccache
+            /root/.cache/vcpkg
+          key: linux-musl-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
+          restore-keys: linux-musl-${{ env.VCPKG_COMMIT }}-
+      - name: Install vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Build DuckDB
+        run: bantou/scripts/build-duckdb.sh
+      - name: Test
+        working-directory: bantou
+        run: cargo test --release --locked
+      - name: Package
+        working-directory: bantou
+        run: |
+          file target/release/bantou-duck || true
+          ! ldd target/release/bantou-duck 2>/dev/null | grep -q '=>' # must be static
+          mkdir -p ../out
+          tar -C target/release -czf ../out/bantou-duck-linux-x86_64.tar.gz bantou-duck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bantou-duck-linux-x86_64
+          path: out/*
+
+  macos:
+    name: darwin-arm64
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Install tools
+        run: brew install ninja ccache
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .ccache
+            ~/.cache/vcpkg
+          key: macos-arm64-${{ env.VCPKG_COMMIT }}-${{ github.sha }}
+          restore-keys: macos-arm64-${{ env.VCPKG_COMMIT }}-
+      - name: Install vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout "$VCPKG_COMMIT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Build DuckDB
+        run: bantou/scripts/build-duckdb.sh
+      - name: Test
+        working-directory: bantou
+        run: cargo test --release --locked
+      - name: Package
+        working-directory: bantou
+        run: |
+          otool -L target/release/bantou-duck
+          mkdir -p ../out
+          tar -C target/release -czf ../out/bantou-duck-darwin-arm64.tar.gz bantou-duck
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bantou-duck-darwin-arm64
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/duck-')
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd out
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "bantou-duck $TAG" \
+            --notes "bantou-duck built from the bantou branch at ${GITHUB_SHA}. See bantou/README.md." \
+            *.tar.gz SHA256SUMS

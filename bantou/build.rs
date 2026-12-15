@@ -40,7 +40,18 @@ fn main() {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
         }
-        (_, "musl") => println!("cargo:rustc-link-lib=static=stdc++"),
+        (_, "musl") => {
+            // libstdc++.a lives in GCC's private directory, which rustc does not search.
+            let out = std::process::Command::new("c++")
+                .arg("-print-file-name=libstdc++.a")
+                .output()
+                .expect("run c++ to locate libstdc++.a");
+            let path = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+            if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+            }
+            println!("cargo:rustc-link-lib=static=stdc++");
+        }
         _ => println!("cargo:rustc-link-lib=dylib=stdc++"),
     }
 }

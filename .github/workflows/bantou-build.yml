@@ -47,7 +47,9 @@ jobs:
       # then comes from llvm-libunwind-static). An explicit
       # target keeps these flags off build scripts and proc-macros.
       CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
-      RUSTFLAGS: -C link-self-contained=no
+      # A plain static executable: rustc's default static-pie crashes at
+      # startup with DuckDB's C++ initializers.
+      RUSTFLAGS: -C link-self-contained=no -C relocation-model=static
     steps:
       - name: Install tools
         run: |
@@ -110,6 +112,15 @@ jobs:
       - name: Test
         working-directory: bantou
         run: cargo test --release --locked
+      - name: Backtrace of a crashed test
+        if: failure() && steps.build.outcome != 'failure'
+        working-directory: bantou
+        run: |
+          apk add --no-cache gdb file
+          for t in $(find target/x86_64-unknown-linux-musl/release -type f -perm -u+x -name 'bantou_duck-*' -o -type f -perm -u+x -name 'archive-*'); do
+            echo "== $t"; file "$t" || true
+            gdb -batch -ex run -ex bt -ex 'info registers rip' "$t" 2>&1 | tail -40
+          done
       - name: Package
         working-directory: bantou
         run: |

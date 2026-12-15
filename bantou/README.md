@@ -1,7 +1,8 @@
 # bantou-duck
 
 A small resident program the [bantou](https://bantou.studio) daemon starts to
-keep an encrypted local archive of IM messages. It links DuckDB statically and
+keep an encrypted local archive of channel messages (IM bots now; email, RSS
+and webhooks later). It links DuckDB statically and
 speaks JSON lines over stdin/stdout. Everything outside `bantou/` and
 `.github/workflows/bantou-build.yml` on this branch is upstream DuckDB.
 
@@ -67,7 +68,7 @@ Error codes: `bad_request`, `not_open`, `forbidden`, `timeout`, `failed`.
 
 ```
 <dir>/archive.duckdb                         encrypted; table messages = recent rows
-<dir>/parquet/chat_id=…/dt=…/part-*.parquet  encrypted, zstd, one partition per chat and day
+<dir>/parquet/conversation_id=…/dt=…/part-*.parquet  encrypted, zstd, one partition per conversation and day
 ```
 
 `flush` moves staging rows into Parquet; `compact` merges a day's files and

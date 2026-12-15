@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 
 const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="; // 32 bytes, base64
 
-fn message(i: i64, chat: &str, day: &str) -> Value {
+fn message(i: i64, conversation: &str, day: &str) -> Value {
     json!({
         "seq": i,
         "message_id": format!("m{i}"),
         "kind": "text",
-        "chat_id": chat,
-        "chat_type": "group",
+        "source_kind": "feishu",
+        "conversation_id": conversation,
+        "conversation_type": "group",
         "sender_id": "ou_secret",
         "sender_name": "Ann",
         "trust": "member",
@@ -58,7 +59,7 @@ fn append_flush_compact_query_round_trip() {
 
     let r = Db::query(
         &conn,
-        "SELECT count(*) AS n FROM agent_messages WHERE chat_id = $1",
+        "SELECT count(*) AS n FROM agent_messages WHERE conversation_id = $1",
         &[json!("oc_a")],
         10,
     )
@@ -85,7 +86,7 @@ fn append_flush_compact_query_round_trip() {
     assert_eq!(count(&conn, "SELECT count(*) FROM agent_messages"), 101);
 
     assert_eq!(db.compact(&conn, "2026-12-14").unwrap()["compacted"], 1);
-    let files = std::fs::read_dir(tmp.join("parquet/chat_id=oc_a/dt=2026-12-14"))
+    let files = std::fs::read_dir(tmp.join("parquet/conversation_id=oc_a/dt=2026-12-14"))
         .unwrap()
         .count();
     assert_eq!(files, 1);
@@ -193,9 +194,9 @@ fn protocol_over_stdio() {
         json!({"id": 4, "op": "append", "db": "c1", "table": "messages", "rows": [message(1, "oc_a", "2026-12-14")]}),
     );
     assert_eq!(r["appended"], 1, "{r}");
-    let ctx = json!({"task_id": "t1", "agent_id": "a1", "purpose": "chat_history"});
+    let ctx = json!({"task_id": "t1", "agent_id": "a1", "purpose": "messages_history"});
     let r = call(
-        json!({"id": 5, "op": "query", "db": "c1", "sql": "SELECT text FROM agent_messages WHERE chat_id = $1", "params": ["oc_a"], "ctx": ctx}),
+        json!({"id": 5, "op": "query", "db": "c1", "sql": "SELECT text FROM agent_messages WHERE conversation_id = $1", "params": ["oc_a"], "ctx": ctx}),
     );
     assert_eq!(r["rows"][0]["text"], "secret note 1", "{r}");
     let r = call(

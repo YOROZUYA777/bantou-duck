@@ -9,13 +9,15 @@ pub const VERSION: i64 = 1;
 /// The UTC day a message belongs to: its partition in Parquet.
 pub const DAY_EXPR: &str = "CAST(CAST(coalesce(ts, received_at) AS TIMESTAMP) AS DATE)";
 
-/// One IM message or message event (recall, edit) per row.
+/// One message or message event (recall, edit) from any channel per row;
+/// platform-specific fields stay in `raw`.
 pub const MESSAGES: &[(&str, &str)] = &[
     ("seq", "BIGINT"),
+    ("source_kind", "VARCHAR"),
     ("message_id", "VARCHAR"),
     ("kind", "VARCHAR"),
-    ("chat_id", "VARCHAR"),
-    ("chat_type", "VARCHAR"),
+    ("conversation_id", "VARCHAR"),
+    ("conversation_type", "VARCHAR"),
     ("thread_id", "VARCHAR"),
     ("sender_id", "VARCHAR"),
     ("sender_name", "VARCHAR"),
@@ -32,10 +34,11 @@ pub const MESSAGES: &[(&str, &str)] = &[
 
 /// Columns agents may see: no platform sender IDs, no raw events.
 pub const AGENT_COLUMNS: &[&str] = &[
+    "source_kind",
     "message_id",
     "kind",
-    "chat_id",
-    "chat_type",
+    "conversation_id",
+    "conversation_type",
     "thread_id",
     "sender_name",
     "sender_member_id",

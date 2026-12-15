@@ -26,7 +26,10 @@ fn main() {
         .warnings(false)
         .cargo_metadata(false)
         .compile("bantou_duck_loader");
-    println!("cargo:rustc-link-search=native={}", env::var("OUT_DIR").unwrap());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        env::var("OUT_DIR").unwrap()
+    );
     // Nothing references the autoregister constructor, so keep the whole archive.
     println!("cargo:rustc-link-lib=static:+whole-archive=bantou_duck_loader");
 
@@ -50,7 +53,11 @@ fn main() {
             if let Some(dir) = path.parent().filter(|d| d.is_absolute()) {
                 println!("cargo:rustc-link-search=native={}", dir.display());
             }
-            println!("cargo:rustc-link-lib=static=stdc++");
+            // As a link arg it goes after every library, including libduckdb-sys's
+            // archive; a link-lib from this crate would come before it and leave
+            // its C++ symbols unresolved. The target links statically, so this
+            // picks libstdc++.a.
+            println!("cargo:rustc-link-arg=-lstdc++");
         }
         _ => println!("cargo:rustc-link-lib=dylib=stdc++"),
     }

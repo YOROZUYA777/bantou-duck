@@ -218,7 +218,7 @@ impl Db {
     }
 
     /// Moves staging rows older than `older_than_secs` into encrypted Parquet,
-    /// partitioned by chat and day. A crash between the copy and the delete
+    /// partitioned by conversation and day. A crash between the copy and the delete
     /// leaves duplicates, which the views and compaction drop.
     pub fn flush(&self, conn: &Connection, older_than_secs: u64) -> Result<Value> {
         let cutoff: String = conn.query_row(
@@ -241,7 +241,7 @@ impl Db {
             .join(format!("flush-{}", uuid::Uuid::new_v4()));
         conn.execute_batch(&format!(
             "COPY (SELECT *, {} AS dt FROM messages WHERE received_at < {cutoff}) TO {} \
-             (FORMAT parquet, PARTITION_BY (chat_id, dt), COMPRESSION zstd, \
+             (FORMAT parquet, PARTITION_BY (conversation_id, dt), COMPRESSION zstd, \
              FILENAME_PATTERN 'part-{{uuid}}', ENCRYPTION_CONFIG {{footer_key: 'k'}});",
             schema::DAY_EXPR,
             quote(&tmp.to_string_lossy()),
@@ -255,7 +255,7 @@ impl Db {
         Ok(json!({ "flushed": n }))
     }
 
-    /// Rewrites each chat's partition for `day` (YYYY-MM-DD) as one file,
+    /// Rewrites each conversation's partition for `day` (YYYY-MM-DD) as one file,
     /// dropping duplicate (message_id, kind) rows.
     pub fn compact(&self, conn: &Connection, day: &str) -> Result<Value> {
         let valid = day.len() == 10
@@ -270,8 +270,8 @@ impl Db {
             return Err(Error::new("bad_request", "day must be YYYY-MM-DD"));
         }
         let mut merged = 0;
-        for chat in fs::read_dir(self.dir.join("parquet"))?.flatten() {
-            let part = chat.path().join(format!("dt={day}"));
+        for conversation in fs::read_dir(self.dir.join("parquet"))?.flatten() {
+            let part = conversation.path().join(format!("dt={day}"));
             let files: Vec<PathBuf> = fs::read_dir(&part)
                 .into_iter()
                 .flatten()

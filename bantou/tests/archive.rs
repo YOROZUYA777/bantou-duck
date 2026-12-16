@@ -126,6 +126,23 @@ fn append_flush_compact_query_round_trip() {
     .unwrap();
     assert_eq!(r["truncated"], true);
     assert_eq!(r["rows"].as_array().unwrap().len(), 3);
+
+    // Export: one plain Parquet per table, deduplicated, readable without the key.
+    let out = db.export(&conn).unwrap();
+    assert_eq!(out["tables"]["messages"], 101, "{out}");
+    let dir = std::path::PathBuf::from(out["dir"].as_str().unwrap());
+    assert!(dir.starts_with(&tmp));
+    assert!(contains(&dir, "secret note"), "the export is plain");
+    let plain = duckdb::Connection::open_in_memory().unwrap();
+    let file = dir.join("messages.parquet");
+    assert_eq!(
+        count(
+            &plain,
+            &format!("SELECT count(*) FROM read_parquet('{}')", file.display())
+        ),
+        101
+    );
+    assert!(dir.join("raw_events.parquet").exists());
 }
 
 #[test]

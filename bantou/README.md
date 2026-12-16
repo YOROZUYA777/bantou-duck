@@ -52,6 +52,7 @@ queries run concurrently (4 at a time).
 | `query_untrusted` | `db`, `sql`, `max_rows`, `ctx`, `raw` | same; SQL is checked first |
 | `flush` | `db`, `older_than_secs` (3600) | `flushed`, `tables` (rows per table) |
 | `compact` | `db`, `day` (`YYYY-MM-DD`) | `compacted` |
+| `export` | `db` | `dir` (a new `<dir>/export/<id>/` with one plain Parquet file per table, deduplicated), `tables` (rows per table); the caller moves it out |
 | `close` | `db` | |
 | `ping` / `shutdown` | | |
 

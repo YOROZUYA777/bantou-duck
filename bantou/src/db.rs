@@ -332,6 +332,35 @@ impl Db {
     }
 }
 
+impl Db {
+    /// Writes every table, deduplicated as its `all_*` view shows it, as one
+    /// plain (unencrypted) Parquet file into a new `export/<id>/` under the
+    /// database's directory, the only place the sandbox lets it write. The
+    /// caller moves the directory where the user wants it.
+    pub fn export(&self, conn: &Connection) -> Result<Value> {
+        let out = self
+            .dir
+            .join("export")
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&out)?;
+        let mut tables = Map::new();
+        for t in self.kind.tables() {
+            let n: i64 =
+                conn.query_row(&format!("SELECT count(*) FROM all_{}", t.name), [], |r| {
+                    r.get(0)
+                })?;
+            let file = out.join(format!("{}.parquet", t.name));
+            conn.execute_batch(&format!(
+                "COPY (SELECT * FROM all_{}) TO {} (FORMAT parquet, COMPRESSION zstd);",
+                t.name,
+                quote(&file.to_string_lossy()),
+            ))?;
+            tables.insert(t.name.into(), n.into());
+        }
+        Ok(json!({ "dir": out, "tables": tables }))
+    }
+}
+
 /// Directories named `name` anywhere under `dir`.
 fn day_dirs(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {

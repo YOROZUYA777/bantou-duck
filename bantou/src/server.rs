@@ -42,6 +42,9 @@ enum Job {
         id: Value,
         day: String,
     },
+    Export {
+        id: Value,
+    },
     /// Fire-and-forget audit row from a query.
     Audit(Value),
     Checkpoint(Sender<()>),
@@ -165,7 +168,7 @@ fn dispatch(
             }
             reply(&state.out, id, Ok(json!({})));
         }
-        "append" | "flush" | "compact" => {
+        "append" | "flush" | "compact" | "export" => {
             let handle = handle(state, &req)?;
             let job = match op {
                 "append" => Job::Append {
@@ -184,6 +187,7 @@ fn dispatch(
                         .and_then(Value::as_u64)
                         .unwrap_or(3600),
                 },
+                "export" => Job::Export { id: id.clone() },
                 _ => Job::Compact {
                     id: id.clone(),
                     day: str_field(&req, "day")?.to_owned(),
@@ -281,6 +285,7 @@ fn writer(db: Db, conn: Connection, jobs: mpsc::Receiver<Job>, out: Out) {
                 older_than_secs,
             } => reply(&out, &id, db.flush(&conn, older_than_secs)),
             Job::Compact { id, day } => reply(&out, &id, db.compact(&conn, &day)),
+            Job::Export { id } => reply(&out, &id, db.export(&conn)),
             Job::Audit(row) => {
                 if let Err(e) = db.append(&conn, "audit", &[row]) {
                     eprintln!("audit write failed: {}", e.message);

@@ -49,8 +49,8 @@ queries run concurrently (4 at a time).
 | `open` | `db`, `dir`, `key`, `kind` (`archive`\|`audit`) | creates or opens `<dir>/archive.duckdb` |
 | `append` | `db`, `table`, `rows` | `appended` |
 | `query` | `db`, `sql`, `params`, `max_rows`, `ctx` | `rows`, `truncated` |
-| `query_untrusted` | `db`, `sql`, `max_rows`, `ctx` | same; SQL is checked first |
-| `flush` | `db`, `older_than_secs` (3600) | `flushed` |
+| `query_untrusted` | `db`, `sql`, `max_rows`, `ctx`, `raw` | same; SQL is checked first |
+| `flush` | `db`, `older_than_secs` (3600) | `flushed`, `tables` (rows per table) |
 | `compact` | `db`, `day` (`YYYY-MM-DD`) | `compacted` |
 | `close` | `db` | |
 | `ping` / `shutdown` | | |
@@ -66,17 +66,25 @@ Error codes: `bad_request`, `not_open`, `forbidden`, `timeout`, `failed`.
 
 ## Storage
 
-```
-<dir>/archive.duckdb                         encrypted; table messages = recent rows
-<dir>/parquet/conversation_id=…/dt=…/part-*.parquet  encrypted, zstd, one partition per conversation and day
-```
+An archive keeps layers (protocol 2), each a staging table in the database
+file that `flush` moves into its own encrypted, zstd Parquet directory:
 
-`flush` moves staging rows into Parquet; `compact` merges a day's files and
-drops duplicates. Views:
+| table | Parquet | one row per | what |
+|---|---|---|---|
+| `raw_events` | `raw/dt=…/` | `event_type, event_id` | the platform's event, `body` byte for byte; never changed |
+| `messages` | `messages/conversation_id=…/dt=…/` | `event_type, event_id` (newest `parser_version`) | parsed from the raw layer; rebuilt when the parser changes |
+| `annotations` | `annotations/dt=…/` | `id` | keep / drop, tags, score, summary, reason, who |
+| `directory` | `directory/dt=…/` | `kind, external_id, name` | user and chat name snapshots |
+| `assets` | `assets_index/dt=…/` | `event_id, source` (newest) | index of stored resources and their fetch status |
 
-- `all_messages`: staging + Parquet.
-- `agent_messages`: the latest copy of each message, without `raw` and
-  `sender_id`.
+An audit database has one table, `audit` (`audit/dt=…/`). `compact` merges a
+day's files per partition and drops duplicates by the table's key. Views:
+
+- `all_<table>`: staging + Parquet, one row per key (the newest).
+- `agent_messages`: one row per message and kind, without `sender_id`, with
+  the latest judgement (`decision`, `tags`, `summary`).
+- `agent_raw_events`: the raw layer, readable by `query_untrusted` only with
+  `raw: true`, which the daemon grants per query.
 
 ## Sandbox
 
@@ -89,4 +97,4 @@ request SQL runs:
 
 `query_untrusted` (agent-written SQL) also has to parse as exactly one
 `SELECT` that reads only `agent_*` views or its own CTEs, with no table
-functions.
+functions; `agent_raw_events` additionally needs `raw: true`.

@@ -22,9 +22,26 @@ fn message(i: i64, conversation: &str, day: &str) -> Value {
         "text": format!("secret note {i}"),
         "mentions": [],
         "attachments": [],
+        "parts": [{ "type": "text", "text": format!("secret note {i}") }],
+        "event_type": "im.message.receive_v1",
+        "event_id": format!("ev{i}"),
+        "parser_version": 1,
         "ts": format!("{day} 10:00:00+00"),
         "received_at": "2026-01-01 00:00:00+00",
-        "raw": { "event": i },
+    })
+}
+
+/// The platform's event as sent: key order and a large number must survive.
+fn raw_event(i: i64) -> Value {
+    json!({
+        "seq": i,
+        "source_kind": "feishu",
+        "event_type": "im.message.receive_v1",
+        "event_id": format!("ev{i}"),
+        "message_id": format!("m{i}"),
+        "conversation_id": "oc_a",
+        "received_at": "2026-01-01 00:00:00+00",
+        "body": format!(r#"{{"z":1,"a":12345678901234567890,"text":"secret raw {i}"}}"#),
     })
 }
 
@@ -80,13 +97,13 @@ fn append_flush_compact_query_round_trip() {
     assert_eq!(db.flush(&conn, 0).unwrap()["flushed"], 2);
     assert_eq!(count(&conn, "SELECT count(*) FROM messages"), 0);
     assert!(
-        !contains(&tmp.join("parquet"), "secret note"),
+        !contains(&tmp.join("messages"), "secret note"),
         "plaintext in Parquet"
     );
     assert_eq!(count(&conn, "SELECT count(*) FROM agent_messages"), 101);
 
     assert_eq!(db.compact(&conn, "2026-12-14").unwrap()["compacted"], 1);
-    let files = std::fs::read_dir(tmp.join("parquet/conversation_id=oc_a/dt=2026-12-14"))
+    let files = std::fs::read_dir(tmp.join("messages/conversation_id=oc_a/dt=2026-12-14"))
         .unwrap()
         .count();
     assert_eq!(files, 1);
@@ -96,6 +113,7 @@ fn append_flush_compact_query_round_trip() {
         &conn,
         "WITH x AS (SELECT * FROM agent_messages) SELECT count(*) AS n FROM x",
         10,
+        false,
     )
     .unwrap();
     assert_eq!(r["rows"][0]["n"], 101);
@@ -117,10 +135,12 @@ fn agent_sql_is_confined() {
     db.append(&conn, "messages", &[message(1, "oc_a", "2026-12-14")])
         .unwrap();
     db.flush(&conn, 0).unwrap();
-    let glob = format!("{}/parquet/**/*.parquet", tmp.display());
+    let glob = format!("{}/messages/**/*.parquet", tmp.display());
     for sql in [
         "SELECT * FROM messages".to_string(),
-        "SELECT raw FROM all_messages".to_string(),
+        "SELECT * FROM all_messages".to_string(),
+        "SELECT * FROM raw_events".to_string(),
+        "SELECT * FROM agent_raw_events".to_string(),
         "SELECT * FROM arch.main.agent_messages".to_string(),
         "SELECT * FROM read_csv('/etc/passwd')".to_string(),
         format!("SELECT * FROM read_parquet('{glob}')"),
@@ -128,13 +148,15 @@ fn agent_sql_is_confined() {
         "SELECT 1; SELECT 2".to_string(),
         "SELECT * FROM agent_messages, messages".to_string(),
     ] {
-        let e = Db::query_untrusted(&conn, &sql, 10).expect_err(&sql);
+        let e = Db::query_untrusted(&conn, &sql, 10, false).expect_err(&sql);
         assert_eq!(e.code, "forbidden", "{sql}: {}", e.message);
     }
-    // agent_messages hides raw and platform sender IDs.
-    let r = Db::query_untrusted(&conn, "SELECT * FROM agent_messages", 10).unwrap();
+    // agent_messages hides platform sender IDs.
+    let r = Db::query_untrusted(&conn, "SELECT * FROM agent_messages", 10, false).unwrap();
     let row = r["rows"][0].as_object().unwrap();
-    assert!(!row.contains_key("raw") && !row.contains_key("sender_id"));
+    assert!(!row.contains_key("sender_id") && row.contains_key("parts"));
+    // Raw events only with raw access.
+    assert!(Db::query_untrusted(&conn, "SELECT * FROM agent_raw_events", 10, true).is_ok());
 }
 
 #[test]
@@ -152,6 +174,97 @@ fn sandbox_blocks_files_and_network_and_is_locked() {
             "{sql} was allowed"
         );
     }
+}
+
+#[test]
+fn raw_events_are_kept_byte_for_byte_and_judgements_join() {
+    let tmp = tempdir();
+    let (db, conn) = Db::open(Kind::Archive, &tmp, KEY).unwrap();
+    db.append(&conn, "raw_events", &[raw_event(1), raw_event(2)])
+        .unwrap();
+    db.append(
+        &conn,
+        "messages",
+        &[
+            message(1, "oc_a", "2026-12-14"),
+            message(2, "oc_a", "2026-12-14"),
+        ],
+    )
+    .unwrap();
+    // Two judgements of m1: the newest counts.
+    db.append(
+        &conn,
+        "annotations",
+        &[
+            json!({ "id": "a1", "message_id": "m1", "decision": "keep", "tags": ["报价"],
+                    "by_kind": "agent", "by_id": "x", "created_at": "2026-12-15 00:00:00+00" }),
+            json!({ "id": "a2", "message_id": "m1", "decision": "drop", "reason": "闲聊",
+                    "by_kind": "member", "by_id": "y", "created_at": "2026-12-16 00:00:00+00" }),
+        ],
+    )
+    .unwrap();
+    db.append(
+        &conn,
+        "directory",
+        &[
+            json!({ "source_kind": "feishu", "kind": "user", "external_id": "ou_1",
+                  "name": "Ann", "seen_at": "2026-12-16 00:00:00+00" }),
+        ],
+    )
+    .unwrap();
+    db.append(
+        &conn,
+        "assets",
+        &[
+            json!({ "event_id": "ev1", "source": "img_1", "type": "image", "status": "pending",
+                  "recorded_at": "2026-12-16 00:00:00+00" }),
+        ],
+    )
+    .unwrap();
+    let flushed = db.flush(&conn, 0).unwrap();
+    assert_eq!(flushed["flushed"], 8, "{flushed}");
+    assert!(
+        !contains(&tmp.join("raw"), "secret raw"),
+        "plaintext in raw Parquet"
+    );
+
+    let r = Db::query(
+        &conn,
+        "SELECT body FROM all_raw_events WHERE event_id = 'ev1'",
+        &[],
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        r["rows"][0]["body"],
+        r#"{"z":1,"a":12345678901234567890,"text":"secret raw 1"}"#
+    );
+    let r = Db::query(
+        &conn,
+        "SELECT message_id, decision FROM agent_messages ORDER BY message_id",
+        &[],
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        r["rows"],
+        json!([{ "message_id": "m1", "decision": "drop" }, { "message_id": "m2", "decision": null }])
+    );
+    // A redelivered raw event is one row; a reparse (newer parser) wins.
+    db.append(&conn, "raw_events", &[raw_event(1)]).unwrap();
+    let mut reparsed = message(1, "oc_a", "2026-12-14");
+    reparsed["parser_version"] = json!(2);
+    reparsed["text"] = json!("parsed again");
+    db.append(&conn, "messages", &[reparsed]).unwrap();
+    assert_eq!(count(&conn, "SELECT count(*) FROM all_raw_events"), 2);
+    let r = Db::query(
+        &conn,
+        "SELECT text FROM all_messages WHERE message_id = 'm1'",
+        &[],
+        10,
+    )
+    .unwrap();
+    assert_eq!(r["rows"], json!([{ "text": "parsed again" }]));
 }
 
 #[test]
@@ -183,7 +296,7 @@ fn protocol_over_stdio() {
         writeln!(stdin, "{req}").unwrap();
         serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
     };
-    assert_eq!(call(json!({"id": 1, "op": "hello"}))["protocol"], 1);
+    assert_eq!(call(json!({"id": 1, "op": "hello"}))["protocol"], 2);
     let r = call(json!({"id": 2, "op": "open", "db": "c1", "dir": tmp, "key": KEY}));
     assert_eq!(r["ok"], true, "{r}");
     let r = call(

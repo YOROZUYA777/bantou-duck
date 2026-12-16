@@ -20,7 +20,8 @@ pub const VERSION: &str = match option_env!("BANTOU_DUCK_VERSION") {
     Some(v) => v,
     None => concat!("dev-", env!("CARGO_PKG_VERSION")),
 };
-pub const PROTOCOL: u32 = 1;
+/// 2: layered archive tables; `query_untrusted` takes `raw`.
+pub const PROTOCOL: u32 = 2;
 const QUERY_SLOTS: usize = 4;
 /// The database name reserved for the audit log.
 const AUDIT_DB: &str = "audit";
@@ -306,7 +307,8 @@ fn run_query(conn: &Connection, req: &Map<String, Value>, untrusted: bool) -> Re
         if req.get("params").is_some_and(|p| !p.is_null()) {
             return Err(bad("query_untrusted takes no params"));
         }
-        Db::query_untrusted(conn, sql, max_rows)
+        let raw = req.get("raw").and_then(Value::as_bool).unwrap_or(false);
+        Db::query_untrusted(conn, sql, max_rows, raw)
     } else {
         let params = req
             .get("params")

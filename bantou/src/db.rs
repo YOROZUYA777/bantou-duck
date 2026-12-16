@@ -12,7 +12,7 @@ use duckdb::types::Value as DValue;
 use duckdb::{Connection, ToSql, params_from_iter};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Kind};
+use crate::schema::{self, Kind, Table};
 use crate::untrusted;
 
 /// Rows a query may return, and the cap a caller cannot raise.
@@ -89,7 +89,9 @@ impl Db {
         if dir_str.contains('\'') {
             return Err(Error::new("bad_request", "dir must not contain quotes"));
         }
-        fs::create_dir_all(dir.join("parquet"))?;
+        for t in kind.tables() {
+            fs::create_dir_all(dir.join(t.dir))?;
+        }
         fs::create_dir_all(dir.join("tmp"))?;
         let file = match kind {
             Kind::Archive => "archive.duckdb",
@@ -122,14 +124,15 @@ impl Db {
 
     fn migrate(&self, conn: &Connection) -> Result<()> {
         let mut ddl = String::from("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT);");
-        for (name, columns) in self.kind.tables() {
-            ddl.push_str(&schema::create_table(name, columns));
+        for t in self.kind.tables() {
+            ddl.push_str(&schema::create_table(t));
         }
         conn.execute_batch(&ddl)?;
-        for (name, columns) in self.kind.tables() {
-            for (col, ty) in *columns {
+        for t in self.kind.tables() {
+            for (col, ty) in t.columns {
                 conn.execute_batch(&format!(
-                    "ALTER TABLE {name} ADD COLUMN IF NOT EXISTS {col} {ty};"
+                    "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {col} {ty};",
+                    t.name
                 ))?;
             }
         }
@@ -140,7 +143,7 @@ impl Db {
         self.refresh_views(conn)
     }
 
-    fn has_parquet(&self) -> bool {
+    fn has_parquet(&self, t: &Table) -> bool {
         fn any(dir: &Path) -> bool {
             fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
                 let p = e.path();
@@ -151,20 +154,21 @@ impl Db {
                 }
             })
         }
-        any(&self.dir.join("parquet"))
+        any(&self.dir.join(t.dir))
     }
 
-    fn parquet_glob(&self) -> String {
-        quote(&self.dir.join("parquet/**/*.parquet").to_string_lossy())
+    fn parquet_glob(&self, t: &Table) -> String {
+        quote(&self.dir.join(t.dir).join("**/*.parquet").to_string_lossy())
     }
 
     pub fn refresh_views(&self, conn: &Connection) -> Result<()> {
-        if self.kind != Kind::Archive {
-            return Ok(());
+        for t in self.kind.tables() {
+            let glob = self.has_parquet(t).then(|| self.parquet_glob(t));
+            conn.execute_batch(&schema::all_view(t, glob.as_deref()))?;
         }
-        let glob = self.has_parquet().then(|| self.parquet_glob());
-        conn.execute_batch(&schema::all_messages_view(glob.as_deref()))?;
-        conn.execute_batch(&schema::agent_messages_view())?;
+        if self.kind == Kind::Archive {
+            conn.execute_batch(&schema::agent_views())?;
+        }
         Ok(())
     }
 
@@ -173,10 +177,8 @@ impl Db {
     pub fn append(&self, conn: &Connection, table: &str, rows: &[Value]) -> Result<usize> {
         let columns = self
             .kind
-            .tables()
-            .iter()
-            .find(|(name, _)| *name == table)
-            .map(|(_, cols)| *cols)
+            .table(table)
+            .map(|t| t.columns)
             .ok_or_else(|| Error::new("bad_request", format!("unknown table {table:?}")))?;
         let mut app = conn.appender_to_catalog_and_db(table, "arch", "main")?;
         for row in rows {
@@ -206,20 +208,27 @@ impl Db {
         run_query(conn, sql, &values, max_rows)
     }
 
-    /// Runs agent-written SQL after the AST check in [`untrusted::check`].
-    pub fn query_untrusted(conn: &Connection, sql: &str, max_rows: usize) -> Result<Value> {
+    /// Runs agent-written SQL after the AST check in [`untrusted::check`];
+    /// `raw` lets it read `agent_raw_events` too.
+    pub fn query_untrusted(
+        conn: &Connection,
+        sql: &str,
+        max_rows: usize,
+        raw: bool,
+    ) -> Result<Value> {
         let sql = strip(sql);
         let ast: String =
             conn.query_row("SELECT json_serialize_sql(?)::VARCHAR", [sql], |r| r.get(0))?;
         let ast: Value =
             serde_json::from_str(&ast).map_err(|e| Error::new("failed", e.to_string()))?;
-        untrusted::check(&ast).map_err(|m| Error::new("forbidden", m))?;
+        untrusted::check(&ast, raw).map_err(|m| Error::new("forbidden", m))?;
         run_query(conn, sql, &[], max_rows)
     }
 
-    /// Moves staging rows older than `older_than_secs` into encrypted Parquet,
-    /// partitioned by conversation and day. A crash between the copy and the delete
-    /// leaves duplicates, which the views and compaction drop.
+    /// Moves staging rows older than `older_than_secs` into encrypted
+    /// Parquet, table by table, partitioned as each table says. A crash
+    /// between the copy and the delete leaves duplicates, which the views and
+    /// compaction drop. Returns the rows moved per table.
     pub fn flush(&self, conn: &Connection, older_than_secs: u64) -> Result<Value> {
         let cutoff: String = conn.query_row(
             "SELECT (CAST(now() AS TIMESTAMP) - to_seconds(?::BIGINT))::VARCHAR",
@@ -227,36 +236,45 @@ impl Db {
             |r| r.get(0),
         )?;
         let cutoff = format!("{}::TIMESTAMPTZ", quote(&cutoff));
-        let n: i64 = conn.query_row(
-            &format!("SELECT count(*) FROM messages WHERE received_at < {cutoff}"),
-            [],
-            |r| r.get(0),
-        )?;
-        if n == 0 {
-            return Ok(json!({ "flushed": 0 }));
+        let mut moved = Map::new();
+        let mut total = 0;
+        for t in self.kind.tables() {
+            let old = format!("{} < {cutoff}", t.time);
+            let n: i64 = conn.query_row(
+                &format!("SELECT count(*) FROM {} WHERE {old}", t.name),
+                [],
+                |r| r.get(0),
+            )?;
+            if n == 0 {
+                continue;
+            }
+            let tmp = self
+                .dir
+                .join("tmp")
+                .join(format!("flush-{}", uuid::Uuid::new_v4()));
+            conn.execute_batch(&format!(
+                "COPY (SELECT *, {} AS dt FROM {} WHERE {old}) TO {} \
+                 (FORMAT parquet, PARTITION_BY ({}), COMPRESSION zstd, \
+                 FILENAME_PATTERN 'part-{{uuid}}', ENCRYPTION_CONFIG {{footer_key: 'k'}});",
+                t.day(),
+                t.name,
+                quote(&tmp.to_string_lossy()),
+                t.partition.join(", "),
+            ))?;
+            move_tree(&tmp, &self.dir.join(t.dir))?;
+            let _ = fs::remove_dir_all(&tmp);
+            conn.execute_batch(&format!("DELETE FROM {} WHERE {old};", t.name))?;
+            moved.insert(t.name.into(), n.into());
+            total += n;
         }
-        let tmp = self
-            .dir
-            .join("tmp")
-            .join(format!("flush-{}", uuid::Uuid::new_v4()));
-        conn.execute_batch(&format!(
-            "COPY (SELECT *, {} AS dt FROM messages WHERE received_at < {cutoff}) TO {} \
-             (FORMAT parquet, PARTITION_BY (conversation_id, dt), COMPRESSION zstd, \
-             FILENAME_PATTERN 'part-{{uuid}}', ENCRYPTION_CONFIG {{footer_key: 'k'}});",
-            schema::DAY_EXPR,
-            quote(&tmp.to_string_lossy()),
-        ))?;
-        move_tree(&tmp, &self.dir.join("parquet"))?;
-        let _ = fs::remove_dir_all(&tmp);
-        conn.execute_batch(&format!(
-            "DELETE FROM messages WHERE received_at < {cutoff};"
-        ))?;
-        self.refresh_views(conn)?;
-        Ok(json!({ "flushed": n }))
+        if total > 0 {
+            self.refresh_views(conn)?;
+        }
+        Ok(json!({ "flushed": total, "tables": moved }))
     }
 
-    /// Rewrites each conversation's partition for `day` (YYYY-MM-DD) as one file,
-    /// dropping duplicate (message_id, kind) rows.
+    /// Rewrites every partition for `day` (YYYY-MM-DD) that holds more than
+    /// one file as a single file, dropping duplicate rows by each table's key.
     pub fn compact(&self, conn: &Connection, day: &str) -> Result<Value> {
         let valid = day.len() == 10
             && day.char_indices().all(|(i, c)| {
@@ -270,37 +288,61 @@ impl Db {
             return Err(Error::new("bad_request", "day must be YYYY-MM-DD"));
         }
         let mut merged = 0;
-        for conversation in fs::read_dir(self.dir.join("parquet"))?.flatten() {
-            let part = conversation.path().join(format!("dt={day}"));
-            let files: Vec<PathBuf> = fs::read_dir(&part)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
-                .collect();
-            if files.len() < 2 {
-                continue;
+        for t in self.kind.tables() {
+            let mut parts = Vec::new();
+            day_dirs(&self.dir.join(t.dir), &format!("dt={day}"), &mut parts);
+            for part in parts {
+                let files: Vec<PathBuf> = fs::read_dir(&part)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+                    .collect();
+                if files.len() < 2 {
+                    continue;
+                }
+                let list: Vec<String> = files.iter().map(|f| quote(&f.to_string_lossy())).collect();
+                let dedupe = if t.key.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " QUALIFY row_number() OVER (PARTITION BY {} ORDER BY {}) = 1",
+                        t.key, t.newest
+                    )
+                };
+                let tmp = self
+                    .dir
+                    .join("tmp")
+                    .join(format!("part-{}.parquet", uuid::Uuid::new_v4()));
+                conn.execute_batch(&format!(
+                    "COPY (SELECT * FROM read_parquet([{}], encryption_config = {{footer_key: 'k'}}){dedupe}) \
+                     TO {} (FORMAT parquet, COMPRESSION zstd, ENCRYPTION_CONFIG {{footer_key: 'k'}});",
+                    list.join(", "),
+                    quote(&tmp.to_string_lossy()),
+                ))?;
+                fs::rename(&tmp, part.join(tmp.file_name().unwrap()))?;
+                for f in &files {
+                    fs::remove_file(f)?;
+                }
+                merged += 1;
             }
-            let list: Vec<String> = files.iter().map(|f| quote(&f.to_string_lossy())).collect();
-            let tmp = self
-                .dir
-                .join("tmp")
-                .join(format!("part-{}.parquet", uuid::Uuid::new_v4()));
-            conn.execute_batch(&format!(
-                "COPY (SELECT * FROM read_parquet([{}], encryption_config = {{footer_key: 'k'}}) \
-                 QUALIFY row_number() OVER (PARTITION BY message_id, kind ORDER BY received_at DESC) = 1) \
-                 TO {} (FORMAT parquet, COMPRESSION zstd, ENCRYPTION_CONFIG {{footer_key: 'k'}});",
-                list.join(", "),
-                quote(&tmp.to_string_lossy()),
-            ))?;
-            fs::rename(&tmp, part.join(tmp.file_name().unwrap()))?;
-            for f in &files {
-                fs::remove_file(f)?;
-            }
-            merged += 1;
         }
         Ok(json!({ "compacted": merged }))
+    }
+}
+
+/// Directories named `name` anywhere under `dir`.
+fn day_dirs(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if e.file_name() == name {
+                out.push(p);
+            } else {
+                day_dirs(&p, name, out);
+            }
+        }
     }
 }
 
